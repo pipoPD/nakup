@@ -107,6 +107,10 @@
   <!-- Rozbaľovacie menu -->
   <div id="more-menu" class="hidden fixed inset-x-0 top-20 z-50 max-w-md mx-auto px-4">
     <div class="bg-white border border-slate-200 rounded-2xl p-2.5 shadow-2xl space-y-1.5">
+      <button id="relearn-btn" type="button" class="w-full flex items-center gap-3 px-4 py-3 text-base font-semibold rounded-xl text-slate-700 hover:bg-slate-100 active:bg-slate-200 transition">
+        <i class="ph-bold ph-list-numbers text-indigo-600 text-2xl"></i>
+        <span>Zapamätať toto poradie</span>
+      </button>
       <button id="clear-completed-btn" type="button" class="w-full flex items-center gap-3 px-4 py-3 text-base font-semibold rounded-xl text-slate-700 hover:bg-slate-100 active:bg-slate-200 transition">
         <i class="ph-bold ph-check-circle text-emerald-600 text-2xl"></i>
         <span>Vyčistiť vybavené (v košíku)</span>
@@ -392,23 +396,54 @@
       }
     }
 
-    function recordCurrentOrderToMaster() {
+    function ensureInMaster() {
       items.forEach(item => {
         const key = normalizeKey(item.title);
-        if (!key) return;
-        if (!masterOrder.find(m => m.key === key)) {
-          masterOrder.push({ key: key, title: item.title });
-        }
+        if (key && !masterOrder.some(m => m.key === key)) masterOrder.push({ key: key, title: item.title });
       });
+    }
 
-      const currentActiveKeys = items.map(i => normalizeKey(i.title)).filter(k => k);
-      masterOrder.sort((a, b) => {
-        const idxA = currentActiveKeys.indexOf(a.key);
-        const idxB = currentActiveKeys.indexOf(b.key);
-        if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-        return 0;
+    // Po presunutí jednej položky si zapamätá len jej nové miesto (za vecou nad ňou).
+    // Ostatné naučené poradie sa nemení, takže malé zoznamy cez týždeň nič nerozhádžu.
+    function learnMove(id) {
+      const idx = items.findIndex(i => i.id === id);
+      if (idx === -1) return;
+      const key = normalizeKey(items[idx].title);
+      if (!key) return;
+      ensureInMaster();
+
+      let prevKey = null, nextKey = null;
+      for (let i = idx - 1; i >= 0; i--) { const k = normalizeKey(items[i].title); if (k && k !== key) { prevKey = k; break; } }
+      for (let i = idx + 1; i < items.length; i++) { const k = normalizeKey(items[i].title); if (k && k !== key) { nextKey = k; break; } }
+
+      const from = masterOrder.findIndex(m => m.key === key);
+      const entry = masterOrder.splice(from, 1)[0];
+      let to = -1;
+      if (prevKey) { const p = masterOrder.findIndex(m => m.key === prevKey); if (p !== -1) to = p + 1; }
+      if (to === -1 && nextKey) { const n = masterOrder.findIndex(m => m.key === nextKey); if (n !== -1) to = n; }
+      if (to === -1) to = masterOrder.length;
+      masterOrder.splice(to, 0, entry);
+      saveMasterOrder();
+    }
+
+    // "Zapamätať toto poradie": tovary zo zoznamu presne v tomto poradí,
+    // ostatné známe tovary ostanú za tou vecou, za ktorou boli doteraz.
+    function relearnFromList() {
+      const titles = {};
+      const result = [];
+      items.forEach(it => {
+        const k = normalizeKey(it.title);
+        if (k && !titles[k]) { titles[k] = it.title; result.push(k); }
       });
-
+      let last = -1;
+      masterOrder.forEach(m => {
+        const at = result.indexOf(m.key);
+        if (at !== -1) { last = at; return; }
+        result.splice(last + 1, 0, m.key);
+        titles[m.key] = m.title;
+        last++;
+      });
+      masterOrder = result.map(k => ({ key: k, title: titles[k] }));
       saveMasterOrder();
     }
 
@@ -652,7 +687,7 @@
       newItems[index] = newItems[target];
       newItems[target] = temp;
       persistOrder(newItems);
-      recordCurrentOrderToMaster();
+      learnMove(id);
       renderList();
     }
     window.moveItemUp = function(id, e) { if (e) e.stopPropagation(); moveItem(id, -1); };
@@ -794,8 +829,9 @@
         delay: 40,
         delayOnTouchOnly: true,
         onStart: function () { isDragging = true; },
-        onEnd: function () {
+        onEnd: function (evt) {
           isDragging = false;
+          const movedId = evt.item ? evt.item.getAttribute('data-id') : null;
           const newOrderedIds = Array.from(el.querySelectorAll('.item-card')).map(elem => elem.getAttribute('data-id'));
 
           const newItems = [];
@@ -808,7 +844,7 @@
           });
 
           persistOrder(newItems);
-          recordCurrentOrderToMaster();
+          if (movedId && evt.oldIndex !== evt.newIndex) learnMove(movedId);
           if (renderPending) { renderPending = false; renderList(); }
         }
       });
@@ -821,7 +857,13 @@
       });
     }
 
-    function showConfirmModal(title, desc, onConfirm) {
+    function showConfirmModal(title, desc, onConfirm, okLabel) {
+      const ok = document.getElementById('modal-confirm');
+      ok.textContent = okLabel || 'Vymazať';
+      ok.classList.toggle('bg-rose-600', !okLabel);
+      ok.classList.toggle('hover:bg-rose-700', !okLabel);
+      ok.classList.toggle('bg-indigo-600', !!okLabel);
+      ok.classList.toggle('hover:bg-indigo-700', !!okLabel);
       document.getElementById('modal-title').textContent = title;
       document.getElementById('modal-desc').textContent = desc;
       pendingModalAction = onConfirm;
@@ -1086,6 +1128,21 @@
             deleteMany(done);
             offerUndo(`Vyčistené: ${copies.length} ${plural(copies.length)}`, function() { restoreItems(copies); });
           }
+        );
+      });
+
+      document.getElementById('relearn-btn').addEventListener('click', function() {
+        moreMenu.classList.add('hidden');
+        if (items.length === 0) return;
+        showConfirmModal(
+          'Zapamätať toto poradie?',
+          'Appka si zapamätá poradie tovaru presne tak, ako je teraz v zozname. Podľa neho bude zaraďovať nové položky.',
+          function() {
+            const backup = masterOrder.map(m => Object.assign({}, m));
+            relearnFromList();
+            offerUndo('Poradie zapamätané', function() { masterOrder = backup; saveMasterOrder(); });
+          },
+          'Zapamätať'
         );
       });
 
